@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta, timezone
+from email.message import Message
+from io import BytesIO
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 import numpy as np
+import pytest
 
 from memgov.adapters.hindsight import HindsightAdapter
 from memgov.dedup_incremental import IncrementalDeduper, signature, strip_meta
@@ -69,6 +73,77 @@ class FakeEmbedder:
         return out
 
 
+def test_bounded_list_does_not_skip_rows_when_a_member_moves_out(monkeypatch):
+    adapter = HindsightAdapter("http://test", "test", page_size=2)
+    rows = [
+        {"id": key, "text": key, "fact_type": "world", "updated_at": now().isoformat()}
+        for key in ("a", "b", "c", "d")
+    ]
+
+    def list_page(method, path):
+        params = parse_qs(urlsplit(path).query)
+        offset, limit = int(params["offset"][0]), int(params["limit"][0])
+        response = {"items": rows[offset : offset + limit], "total": len(rows)}
+        if len(rows) == 4:
+            rows.pop(0)
+        return response
+
+    monkeypatch.setattr(adapter, "_request", list_page)
+    found = adapter.list_memories(since=now(), until=now() + timedelta(minutes=1))
+    assert {record.id for record in found} == {"b", "c", "d"}
+
+
+def test_legacy_checkpoint_rechecks_an_overlap_version_missing_from_the_index(tmp_path, monkeypatch):
+    adapter = HindsightAdapter("http://test", "test")
+    reference = datetime.now(timezone.utc)
+    seen = (reference - timedelta(minutes=2)).isoformat()
+    checkpoint = tmp_path / "cursor.json"
+    checkpoint.write_text(json.dumps({
+        "bank": adapter.bank, "endpoint": adapter.base_url,
+        "last_successful_scan_at": (reference - timedelta(minutes=1)).isoformat(),
+        "recent_updates": {"seen": seen},
+    }))
+    item = {"id": "seen", "text": "stable fact", "fact_type": "world", "updated_at": seen}
+    monkeypatch.setattr(adapter, "_request", lambda *args: {"items": [item], "total": 1})
+    index = EmbeddingIndex(str(tmp_path / "idx.npz"))
+    index.upsert([("already-indexed", unit(1, 0, 0, 0, 0, 0, 0, 0))])
+    index.save()
+    deduper = IncrementalDeduper(adapter, FakeEmbedder({}), index, Ledger(str(tmp_path)))
+    assert deduper.run(40, checkpoint=checkpoint).records_scanned == 1
+    assert "seen" in index.id_set()
+
+
+def test_checkpoint_with_indexed_history_rejects_empty_index(tmp_path):
+    adapter = HindsightAdapter("http://test", "test")
+    checkpoint = tmp_path / "cursor.json"
+    reference = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+    state = {"bank": adapter.bank, "endpoint": adapter.base_url,
+             "last_successful_scan_at": reference, "recent_updates": {"old": reference}}
+    checkpoint.write_text(json.dumps(state))
+    index = EmbeddingIndex(str(tmp_path / "idx.npz"))
+    deduper = IncrementalDeduper(adapter, FakeEmbedder({}), index, Ledger(str(tmp_path)))
+    with pytest.raises(ValueError, match="restore the embedding index"):
+        deduper.run(40, checkpoint=checkpoint)
+    assert json.loads(checkpoint.read_text()) == state
+
+
+def test_checkpoint_rejects_switching_away_from_its_saved_index(tmp_path, monkeypatch):
+    adapter = HindsightAdapter("http://test", "test")
+    monkeypatch.setattr(adapter, "_request", lambda *args: {"items": [], "total": 0})
+    checkpoint = tmp_path / "cursor.json"
+    ledger = Ledger(str(tmp_path / "runs"))
+
+    def scan(index_name):
+        index = EmbeddingIndex(str(tmp_path / index_name))
+        return IncrementalDeduper(adapter, FakeEmbedder({}), index, ledger).run(40, checkpoint=checkpoint)
+
+    scan("original.npz")
+    before = checkpoint.read_bytes()
+    with pytest.raises(ValueError, match="another embedding index"):
+        scan("new.npz")
+    assert checkpoint.read_bytes() == before
+
+
 def test_checkpoint_catches_up_and_skips_only_scanned_versions(tmp_path, monkeypatch):
     adapter = HindsightAdapter("http://test", "test")
     checkpoint = tmp_path / "cursor.json"
@@ -98,8 +173,10 @@ def test_checkpoint_catches_up_and_skips_only_scanned_versions(tmp_path, monkeyp
             seen.extend(texts)
             return super().embed(texts)
 
-    deduper = IncrementalDeduper(adapter, Recorder({}), EmbeddingIndex(str(tmp_path / "idx.npz")),
-                                 Ledger(str(tmp_path)))
+    index = EmbeddingIndex(str(tmp_path / "idx.npz"))
+    index.upsert([("seen", unit(1, 0, 0, 0, 0, 0, 0, 0))])
+    index.save()
+    deduper = IncrementalDeduper(adapter, Recorder({}), index, Ledger(str(tmp_path)))
     report = deduper.run(40, checkpoint=checkpoint)
     assert calls[0][1]["start_date"] == [(previous - timedelta(minutes=10)).isoformat()]
     assert calls[0][1]["end_date"] == [(previous + timedelta(hours=2)).isoformat()]
@@ -124,6 +201,268 @@ def test_failed_incremental_window_leaves_checkpoint_for_retry(tmp_path, monkeyp
                                  Ledger(str(tmp_path)))
     assert deduper.run(40, checkpoint=checkpoint).ai["skipped"] == "hindsight_unreachable"
     assert json.loads(checkpoint.read_text()) == old
+
+
+@pytest.mark.parametrize("failure", [504, TimeoutError("candidate lookup timed out")])
+def test_candidate_lookup_failure_retries_the_same_window(tmp_path, monkeypatch, failure):
+    import urllib.request
+
+    adapter = HindsightAdapter("http://test", "test")
+    checkpoint = tmp_path / "cursor.json"
+    reference = datetime.now(timezone.utc)
+    old_window = {"bank": adapter.bank, "endpoint": adapter.base_url,
+                  "last_successful_scan_at": (reference - timedelta(hours=1)).isoformat()}
+    checkpoint.write_text(json.dumps(old_window))
+    new = {"id": "new", "text": "a longer description", "fact_type": "world",
+           "updated_at": (reference - timedelta(minutes=2)).isoformat()}
+    peer = {"id": "peer", "text": "a description", "type": "world", "state": "valid"}
+    failed = True
+
+    def response(request, timeout):
+        if "/memories/list?" in request.full_url:
+            return BytesIO(json.dumps({"items": [new], "total": 1}).encode())
+        if request.full_url.endswith("/peer") and failed:
+            if isinstance(failure, int):
+                raise HTTPError(request.full_url, failure, "gateway timeout", Message(), BytesIO(b"{}"))
+            raise failure
+        item = peer if request.full_url.endswith("/peer") else new
+        return BytesIO(json.dumps(item).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", response)
+    index = EmbeddingIndex(str(tmp_path / "idx.npz"))
+    vector = unit(1, 0, 0, 0, 0, 0, 0, 0)
+    index.upsert([("peer", vector)])
+    index.save()
+    deduper = IncrementalDeduper(adapter, FakeEmbedder({new["text"]: vector}), index,
+                                 Ledger(str(tmp_path)))
+    first = deduper.run(40, checkpoint=checkpoint)
+    assert first.ai["checkpoint_advanced"] is False
+    assert json.loads(checkpoint.read_text()) == old_window
+    failed = False
+    second = deduper.run(40, checkpoint=checkpoint)
+    assert [(a.memory_id, a.replacement_id) for a in second.actions] == [("peer", "new")]
+
+
+def test_first_scan_failure_keeps_its_original_window(tmp_path, monkeypatch):
+    import memgov.dedup_incremental as incremental
+
+    start = now()
+
+    class Clock(datetime):
+        current = start
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current.astimezone(tz)
+
+    windows = []
+    adapter = HindsightAdapter("http://test", "test")
+    added = start - timedelta(minutes=39)
+
+    def list_page(method, path):
+        p = parse_qs(urlsplit(path).query)
+        since, until = (datetime.fromisoformat(p[k][0]) for k in ("start_date", "end_date"))
+        windows.append((since, until))
+        if len(windows) == 1:
+            raise TimeoutError("temporarily unavailable")
+        items = [{"id": "old", "text": "durable fact", "fact_type": "world",
+                  "updated_at": added.isoformat()}] if since <= added < until else []
+        return {"items": items, "total": len(items)}
+
+    monkeypatch.setattr(incremental, "datetime", Clock)
+    monkeypatch.setattr(adapter, "_request", list_page)
+    checkpoint = tmp_path / "cursor.json"
+    index = EmbeddingIndex(str(tmp_path / "idx.npz"))
+    deduper = IncrementalDeduper(adapter, FakeEmbedder({}), index, Ledger(str(tmp_path)))
+    assert deduper.run(40, checkpoint=checkpoint).ai["skipped"] == "hindsight_unreachable"
+    Clock.current += timedelta(hours=1)
+    assert deduper.run(40, checkpoint=checkpoint).records_scanned == 1
+    assert windows == [(start - timedelta(minutes=40), start)] * 2
+    assert "old" in index.id_set()
+
+
+def test_checkpoint_continues_after_hitting_the_action_limit(tmp_path, monkeypatch):
+    adapter = HindsightAdapter("http://test", "test")
+    stamp = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+    items = [
+        {"id": key, "text": text, "fact_type": "world", "updated_at": stamp}
+        for key, text in [("a", "alpha"), ("b", "longer alpha"),
+                          ("c", "beta"), ("d", "longer beta")]
+    ]
+    by_id = {i["id"]: i for i in items}
+
+    def request(method, path):
+        if "/memories/list?" in path:
+            return {"items": items, "total": len(items)}
+        return by_id[urlsplit(path).path.rsplit("/", 1)[-1]]
+
+    monkeypatch.setattr(adapter, "_request", request)
+    mappings = {item["text"]: unit(1, 0) if item["id"] in ("a", "b") else unit(0, 1)
+                for item in items}
+    checkpoint = tmp_path / "cursor.json"
+    index_path = tmp_path / "idx.npz"
+    ledger = Ledger(str(tmp_path))
+
+    def run():
+        return IncrementalDeduper(adapter, FakeEmbedder(mappings), EmbeddingIndex(str(index_path)),
+                                  ledger, max_actions=1).run(40, checkpoint=checkpoint)
+
+    first, second, third = run(), run(), run()
+    assert [a.memory_id for a in first.actions] == ["a"]
+    assert [a.memory_id for a in second.actions] == ["c"]
+    assert not third.actions
+    assert third.ai["checkpoint_advanced"] is True
+
+
+def test_checkpoint_action_limit_retries_remaining_candidates_of_the_last_record(tmp_path, monkeypatch):
+    adapter = HindsightAdapter("http://test", "test")
+    stamp = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+    source = {"id": "source", "text": "the fuller description", "fact_type": "world", "updated_at": stamp}
+    vector = unit(1, 0)
+    checkpoint = tmp_path / "cursor.json"
+    index_path = tmp_path / "idx.npz"
+    index = EmbeddingIndex(str(index_path))
+    index.upsert([("old-a", vector), ("old-b", vector)])
+    index.save()
+
+    def request(method, path):
+        if "/memories/list?" in path:
+            return {"items": [source], "total": 1}
+        key = urlsplit(path).path.rsplit("/", 1)[-1]
+        return source if key == "source" else {"id": key, "text": "description", "fact_type": "world"}
+
+    monkeypatch.setattr(adapter, "_request", request)
+    deduper = IncrementalDeduper(adapter, FakeEmbedder({source["text"]: vector}), index,
+                                 Ledger(str(tmp_path / "runs")), max_actions=1)
+    reports = [deduper.run(40, checkpoint=checkpoint) for _ in range(3)]
+    assert all(len(report.actions) <= 1 for report in reports)
+    assert [report.ai["checkpoint_advanced"] for report in reports] == [False, False, True]
+    assert {a.memory_id for report in reports for a in report.actions} == {"old-a", "old-b"}
+
+
+def test_checkpoint_write_ignores_stale_temporary_symlink(tmp_path, monkeypatch):
+    adapter = HindsightAdapter("http://test", "test")
+    monkeypatch.setattr(adapter, "_request", lambda *args: {"items": [], "total": 0})
+    checkpoint = tmp_path / "cursor.json"
+    target = tmp_path / "unrelated"
+    target.write_text("original")
+    checkpoint.with_name("cursor.json.tmp").symlink_to(target)
+    index = EmbeddingIndex(str(tmp_path / "idx.npz"))
+    deduper = IncrementalDeduper(adapter, FakeEmbedder({}), index, Ledger(str(tmp_path)))
+    assert deduper.run(40, checkpoint=checkpoint).ai["checkpoint_advanced"] is True
+    assert target.read_text() == "original"
+    assert checkpoint.is_file() and not checkpoint.is_symlink()
+
+
+def test_checkpoint_replace_failure_keeps_audit_and_disk_consistent(tmp_path, monkeypatch):
+    import memgov.dedup_incremental as incremental
+
+    adapter = HindsightAdapter("http://test", "test")
+    monkeypatch.setattr(adapter, "_request", lambda *args: {"items": [], "total": 0})
+    checkpoint = tmp_path / "cursor.json"
+    previous = {"bank": adapter.bank, "endpoint": adapter.base_url,
+                "last_successful_scan_at": now().isoformat(), "recent_updates": {}}
+    checkpoint.write_text(json.dumps(previous))
+
+    replace = incremental.os.replace
+
+    def fail_replace(source, target):
+        if target == checkpoint:
+            raise PermissionError("cannot replace checkpoint")
+        replace(source, target)
+
+    monkeypatch.setattr(incremental.os, "replace", fail_replace)
+    ledger = Ledger(str(tmp_path / "runs"))
+    index = EmbeddingIndex(str(tmp_path / "idx.npz"))
+    deduper = IncrementalDeduper(adapter, FakeEmbedder({}), index, ledger)
+    with pytest.raises(PermissionError, match="cannot replace checkpoint"):
+        deduper.run(40, checkpoint=checkpoint)
+    assert json.loads(checkpoint.read_text()) == previous
+    saved = ledger.latest_run()
+    assert saved is not None
+    assert Ledger.load_run(str(saved))["ai"]["checkpoint_advanced"] is False
+
+
+def test_audit_rewrite_failure_leaves_a_resolvable_checkpoint(tmp_path, monkeypatch):
+    import memgov.dedup_incremental as incremental
+
+    adapter = HindsightAdapter("http://test", "test")
+    monkeypatch.setattr(adapter, "_request", lambda *args: {"items": [], "total": 0})
+    checkpoint = tmp_path / "cursor.json"
+    ledger = Ledger(str(tmp_path / "runs"))
+    index = EmbeddingIndex(str(tmp_path / "idx.npz"))
+    deduper = IncrementalDeduper(adapter, FakeEmbedder({}), index, ledger)
+    replace = incremental.os.replace
+
+    def fail_report_rewrite(source, target):
+        if target.parent == ledger.runs_dir:
+            raise PermissionError("cannot update report")
+        replace(source, target)
+
+    monkeypatch.setattr(incremental.os, "replace", fail_report_rewrite)
+    with pytest.raises(PermissionError, match="cannot update report"):
+        deduper.run(40, checkpoint=checkpoint)
+    saved = ledger.latest_run()
+    assert saved is not None
+    report = Ledger.load_run(str(saved))
+    assert report["ai"]["checkpoint_advanced"] is None
+    state = json.loads(checkpoint.read_text())
+    assert state["last_completed_run_id"] == report["run_id"]
+    assert state["last_successful_scan_at"] == report["ai"]["window_end"]
+
+
+def test_cli_checkpoint_name_can_end_in_lock(tmp_path, monkeypatch):
+    pytest.importorskip("fcntl")
+    from memgov import cli
+
+    checkpoint = tmp_path / "cursor.lock"
+
+    def run(args):
+        assert not checkpoint.exists()
+        checkpoint.write_text("checkpoint state")
+        return 0
+
+    monkeypatch.setattr(cli, "_run_dedup_incremental", run)
+    assert cli.main(["dedup-incremental", "--adapter", "hindsight", "--checkpoint", str(checkpoint),
+                     "--runs-dir", str(tmp_path)]) == 0
+    assert checkpoint.read_text() == "checkpoint state"
+
+
+def test_cli_rejects_checkpoint_and_index_path_collision(tmp_path):
+    from memgov import cli
+
+    checkpoint = tmp_path / "index.npz"
+    checkpoint.write_bytes(b"index data")
+    with pytest.raises(SystemExit, match="paths must be distinct"):
+        cli.main(["dedup-incremental", "--adapter", "hindsight", "--checkpoint", str(checkpoint),
+                  "--index", str(checkpoint), "--runs-dir", str(tmp_path)])
+    assert checkpoint.read_bytes() == b"index data"
+
+
+@pytest.mark.parametrize("shared", ["index", "caches"])
+def test_cli_serializes_different_checkpoints_using_shared_files(tmp_path, monkeypatch, capsys, shared):
+    pytest.importorskip("fcntl")
+    from memgov import cli
+
+    def options(name):
+        runs_dir = tmp_path / ("runs" if shared == "caches" else name)
+        index = tmp_path / ("shared.npz" if shared == "index" else name + ".npz")
+        return ["dedup-incremental", "--adapter", "hindsight", "--json",
+                "--checkpoint", str(tmp_path / (name + ".json")), "--index", str(index),
+                "--runs-dir", str(runs_dir)]
+
+    started = []
+
+    def run(args):
+        started.append(args.checkpoint.name)
+        if len(started) == 1:
+            assert cli.main(options("second")) == 0
+        return 0
+
+    monkeypatch.setattr(cli, "_run_dedup_incremental", run)
+    assert cli.main(options("first")) == 0
+    assert started == ["first.json"]
+    assert json.loads(capsys.readouterr().out)["ai"]["skipped"] == "scan_already_running"
 
 
 def unit(*vals):

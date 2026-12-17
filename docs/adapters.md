@@ -67,12 +67,18 @@ Important limits:
   recorded as irreversible.
 - **Two write switches.** `--apply` turns off dry-run; `MEMGOV_ALLOW_WRITE=1` (or
   `allow_write=True`) unlocks the adapter. Both must agree.
-- **Pagination** is `limit`/`offset` with a 500-record page cap. The Hindsight
-  adapter accepts `since` and `until` bounds on `updated_at`.
+- **Pagination.** Ordinary lists use `limit` and `offset` with a default page size
+  of 500. Checkpointed scans read each bounded `updated_at` window from offset zero.
+  The lower bound is inclusive and the upper bound is exclusive. The scan retries
+  with a larger page when needed and keeps the checkpoint if the response stays incomplete.
 - **Resumable dry runs.** Pass `--checkpoint <path>` to `dedup-incremental` with
-  the Hindsight adapter. The first run uses `--window-minutes`. Later runs resume
-  from the last completed window and look back ten minutes to catch late writes.
-  Use a separate checkpoint and index for each bank.
+  the Hindsight adapter. The first window is saved before the request. Later runs
+  resume from the last completed window with a ten-minute overlap. A failed lookup
+  leaves the cursor in place. When the action limit is reached, later runs scan the
+  same window and skip the actions already reported there.
+- **Local state.** Use a dedicated checkpoint, index and runs directory for each bank.
+  Keep the checkpoint with its index when backing up or restoring scan state. The
+  command uses POSIX file locks on the checkpoint, index, caches and action ledger.
 
 ## Adding an adapter
 

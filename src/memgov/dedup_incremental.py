@@ -25,10 +25,11 @@ import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Callable, Dict, Optional, Tuple
 
 from .adapters.base import Adapter
-from .adapters.hindsight import HindsightAdapter
+from .adapters.hindsight import HindsightAdapter, LookupUnavailable
 from .embeddings import EmbeddingClient, EmbeddingIndex
 from .ledger import Ledger
 from .models import Action, MemoryRecord, ScanReport
@@ -66,6 +67,23 @@ def strip_meta(text: str) -> str:
 def signature(text: str) -> Tuple[str, ...]:
     """Set of numeric/ID tokens, used as a hard gate before invalidating."""
     return tuple(sorted(set(TOKEN_RE.findall(strip_meta(text)))))
+
+
+def _replace_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                prefix=f".{path.name}.", delete=False) as handle:
+            temporary = Path(handle.name)
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 class IncrementalDeduper:
@@ -136,26 +154,44 @@ class IncrementalDeduper:
 
     def run(self, window_minutes: int = 10, *, checkpoint: Optional[Path] = None) -> ScanReport:
         now = datetime.now(timezone.utc)
-        since = now - timedelta(minutes=window_minutes)
+        since, until = now - timedelta(minutes=window_minutes), now
         previous = None
-        recent_updates: Dict[str, str] = {}
         overlap = timedelta(minutes=10)
+        recent_updates: Dict[str, str] = {}
+        state: dict = {}
         adapter = self.adapter
-        until = now
         if checkpoint is not None:
-            if not self.dry_run or not isinstance(adapter, HindsightAdapter):
-                raise ValueError("incremental checkpoints require a Hindsight dry run")
+            if (not self.dry_run or not isinstance(adapter, HindsightAdapter)
+                    or window_minutes <= 0 or self.max_actions <= 0):
+                raise ValueError("a checkpoint requires a Hindsight dry run with positive limits")
+            index_path = Path(self.index.path).resolve()
+            if checkpoint.resolve() == index_path:
+                raise ValueError("checkpoint and index paths must be distinct")
+            identity = {"bank": adapter.bank, "endpoint": adapter.base_url, "index_path": str(index_path)}
             if checkpoint.exists():
-                saved = json.loads(checkpoint.read_text(encoding="utf-8"))
-                if saved.get("bank") != adapter.bank or saved.get("endpoint") != adapter.base_url:
+                state = json.loads(checkpoint.read_text(encoding="utf-8"))
+                if state.get("bank") != adapter.bank or state.get("endpoint") != adapter.base_url:
                     raise ValueError("incremental checkpoint belongs to another Hindsight bank")
-                previous = datetime.fromisoformat(saved["last_successful_scan_at"])
-                if previous.tzinfo is None or previous > now:
-                    raise ValueError("incremental checkpoint has an invalid timestamp")
-                since = previous - overlap
-                # Catch up over successive runs without sending a whole outage to the judge at once.
-                until = min(now, previous + timedelta(minutes=3 * window_minutes))
-                recent_updates = saved.get("recent_updates", {})
+                if state.get("index_path", str(index_path)) != str(index_path):
+                    raise ValueError("incremental checkpoint belongs to another embedding index")
+                if (state.get("index_nonempty") or state.get("recent_updates")) and not len(self.index):
+                    raise ValueError("restore the embedding index before resuming its checkpoint")
+                if state.get("last_successful_scan_at"):
+                    previous = datetime.fromisoformat(state["last_successful_scan_at"])
+                    if previous.tzinfo is None or previous > now:
+                        raise ValueError("incremental checkpoint has an invalid timestamp")
+                    since = previous - overlap
+                    # Bound each catch-up interval after a long outage.
+                    until = min(now, previous + timedelta(minutes=3 * window_minutes))
+                    recent_updates = state.get("recent_updates") or {}
+                if pending := state.get("pending_window"):
+                    since, until = (datetime.fromisoformat(pending[key]) for key in ("start", "end"))
+                    if since.tzinfo is None or until.tzinfo is None or not since < until <= now:
+                        raise ValueError("incremental checkpoint has an invalid pending window")
+            else:
+                # Persist the first lower bound before contacting Hindsight.
+                state = {**identity, "pending_window": {"start": since.isoformat(), "end": until.isoformat()}}
+                _replace_json(checkpoint, state)
 
         report = ScanReport(
             run_id=uuid.uuid4().hex[:12],  # write_run prefixes the timestamp itself
@@ -186,6 +222,8 @@ class IncrementalDeduper:
             report.warnings.append(f"hindsight unreachable: {type(exc).__name__}: {exc}")
             report.ai["skipped"] = "hindsight_unreachable"
             report.ai["summary"] = {"scanned": 0, "actions": 0}
+            if checkpoint is not None:
+                report.ai["checkpoint_advanced"] = False
             report.finished_at = datetime.now(timezone.utc)
             report.run_file = str(self.ledger.write_run(report))
             return report
@@ -195,8 +233,10 @@ class IncrementalDeduper:
              if r.updated_at and r.updated_at >= until - overlap}
             if checkpoint is not None else {}
         )
-        records = [r for r in records if not r.updated_at or
-                   recent_updates.get(r.id) != r.updated_at.isoformat()]
+        if recent_updates:
+            indexed_ids = self.index.id_set()
+            records = [r for r in records if r.id not in indexed_ids or not r.updated_at
+                       or recent_updates.get(r.id) != r.updated_at.isoformat()]
         report.records_scanned = len(records)
         report.ai["already_scanned"] = fetched - len(records)
 
@@ -216,7 +256,8 @@ class IncrementalDeduper:
         )
 
         cache: Dict[str, Optional[MemoryRecord]] = {r.id: r for r in records}
-        acted: set = set()
+        acted: set = set(state.get("reported_action_ids") or ())
+        action_limit_reached = False
         seen_pairs: set = set()
         uncertain = 0
         sig_blocked = 0
@@ -224,14 +265,25 @@ class IncrementalDeduper:
         lifecycle_blocked = 0
         unresolved_replacement = 0
         judge_errors = 0
+        lookup_errors = 0
+
+        def read_current(memory_id: str) -> Optional[MemoryRecord]:
+            nonlocal lookup_errors
+            try:
+                return adapter.get_memory(memory_id)
+            except LookupUnavailable as exc:
+                lookup_errors += 1
+                report.warnings.append(str(exc))
+                return None
 
         for rec, vec in zip(records, vectors):
-            if len(report.actions) >= self.max_actions:
+            if action_limit_reached or len(report.actions) >= self.max_actions:
                 break
-            if vec is None:
+            if vec is None or (checkpoint is not None and rec.id in acted):
                 continue
+            excluded_ids = [rec.id, *acted] if checkpoint is not None else [rec.id]
             for other_id, cos in self.index.knn(
-                vec, top_k=self.top_k, exclude=[rec.id], min_cos=self.boundary_low
+                vec, top_k=self.top_k, exclude=excluded_ids, min_cos=self.boundary_low
             ):
                 if other_id in acted or other_id == rec.id:
                     continue
@@ -239,11 +291,10 @@ class IncrementalDeduper:
                 if pair_key in seen_pairs:
                     continue
                 seen_pairs.add(pair_key)
-                other = cache.get(other_id)
-                if other is None:
-                    other = self.adapter.get_memory(other_id)
-                    cache[other_id] = other
-                if other is None:
+                if other_id not in cache:
+                    cache[other_id] = read_current(other_id)
+                other = cache[other_id]
+                if other is None or other.state != "valid":
                     continue
 
                 keep, drop = (rec, other) if self._is_newer(rec, other) else (other, rec)
@@ -265,7 +316,7 @@ class IncrementalDeduper:
                 # A dry-run action can point at a replacement that was already
                 # invalidated (404) by an earlier run. Never turn that into an
                 # apply: the drop would lose its only survivor.
-                keep_live = self.adapter.get_memory(keep.id)
+                keep_live = read_current(keep.id)
                 if keep_live is None or keep_live.state != "valid":
                     unresolved_replacement += 1
                     report.warnings.append(
@@ -291,9 +342,9 @@ class IncrementalDeduper:
                 acted.add(drop.id)
                 duplicates += 1
                 if len(report.actions) >= self.max_actions:
-                    report.warnings.append(
-                        f"max_actions={self.max_actions} reached; remaining pairs skipped"
-                    )
+                    action_limit_reached = True
+                    status = "remaining pairs will be scanned on retry" if checkpoint else "remaining pairs skipped"
+                    report.warnings.append(f"max_actions={self.max_actions} reached; {status}")
                     break
 
         report.ai["summary"] = {
@@ -304,22 +355,38 @@ class IncrementalDeduper:
             "lifecycle_blocked": lifecycle_blocked,
             "unresolved_replacement": unresolved_replacement,
             "judge_errors": judge_errors,
+            "lookup_errors": lookup_errors,
             "applied": sum(1 for a in report.actions if a.applied),
             "errors": sum(1 for a in report.actions if a.error),
         }
-        complete = (len(pairs) == len(records) and not judge_errors
-                    and not report.ai["summary"]["errors"] and len(report.actions) < self.max_actions)
+        complete = (len(pairs) == len(records) and not judge_errors and not lookup_errors
+                    and not report.ai["summary"]["errors"] and not action_limit_reached)
         if checkpoint is not None:
-            report.ai["checkpoint_advanced"] = complete
-            report.ai["catching_up"] = until < now
+            report.ai.update(checkpoint_advanced=None if complete else False, catching_up=until < now)
         report.finished_at = datetime.now(timezone.utc)
-        report.run_file = str(self.ledger.write_run(report))
-        if checkpoint is not None and complete and isinstance(adapter, HindsightAdapter):
-            temp = checkpoint.with_name(checkpoint.name + ".tmp")
-            temp.write_text(json.dumps({"bank": adapter.bank, "endpoint": adapter.base_url,
-                                        "last_successful_scan_at": until.isoformat(),
-                                        "recent_updates": next_updates}), encoding="utf-8")
-            os.replace(temp, checkpoint)
+        report_path = self.ledger.write_run(report)
+        report.run_file = str(report_path)
+        if checkpoint is not None and isinstance(adapter, HindsightAdapter):
+            state_identity = {"bank": adapter.bank, "endpoint": adapter.base_url,
+                              "index_path": str(Path(self.index.path).resolve()),
+                              "index_nonempty": bool(len(self.index))}
+            if complete:
+                # Persist the actions before advancing. An interrupted report
+                # update can be reconciled against the run ID in the checkpoint.
+                next_state = {**state_identity, "last_successful_scan_at": until.isoformat(),
+                              "last_completed_run_id": report.run_id, "recent_updates": next_updates}
+                try:
+                    _replace_json(checkpoint, next_state)
+                except OSError:
+                    report.ai["checkpoint_advanced"] = False
+                    _replace_json(report_path, report.to_dict())
+                    raise
+                report.ai["checkpoint_advanced"] = True
+                _replace_json(report_path, report.to_dict())
+            elif action_limit_reached:
+                state.update(state_identity, pending_window={"start": since.isoformat(), "end": until.isoformat()},
+                             reported_action_ids=sorted(acted))
+                _replace_json(checkpoint, state)
         return report
 
 

@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import sys
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -145,21 +146,44 @@ def add_adapter_args(p: argparse.ArgumentParser) -> None:
 
 
 def cmd_dedup_incremental(args: argparse.Namespace) -> int:
-    if args.checkpoint is None:
+    if args.checkpoint is not None and (
+        args.window_minutes <= 0 or args.max_actions <= 0 or args.apply or args.adapter != "hindsight"
+    ):
+        raise SystemExit("--checkpoint needs positive limits and a Hindsight dry run")
+
+    runs_dir = Path(args.runs_dir).resolve()
+    index = Path(args.index or runs_dir / "embed-bank.npz").resolve()
+    cache_paths = [(runs_dir / name).resolve() for name in ("embed-cache.json", "dedup-judge-cache.json")]
+    resources = [index, *cache_paths, (runs_dir / "ledger.jsonl").resolve()]
+    if args.checkpoint is not None:
+        args.checkpoint = args.checkpoint.resolve()
+        resources.append(args.checkpoint)
+    locks = [p.with_name(p.name + ".lock") for p in resources]
+    temporary = [index.with_name(index.name + ".tmp.npz"),
+                 *(p.with_name(p.name + ".tmp") for p in cache_paths)]
+    paths = [*resources, *locks, *(p.resolve() for p in temporary)]
+    if len(set(paths)) != len(paths):
+        raise SystemExit("checkpoint, index, cache, ledger and lock paths must be distinct")
+    args.runs_dir, args.index = str(runs_dir), str(index)
+
+    try:
+        import fcntl
+    except ImportError:
+        if args.checkpoint is not None:
+            raise SystemExit("--checkpoint requires POSIX file locking") from None
         return _run_dedup_incremental(args)
-    if args.window_minutes <= 0 or args.apply or args.adapter != "hindsight":
-        raise SystemExit("--checkpoint needs a positive window and a Hindsight dry run")
 
-    import fcntl
-
-    args.checkpoint.parent.mkdir(parents=True, exist_ok=True)
-    with args.checkpoint.with_suffix(".lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            if args.json:
-                print(json.dumps({"ai": {"skipped": "scan_already_running"}}))
-            return 0
+    with ExitStack() as stack:
+        for path in sorted(locks):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            stack.callback(os.close, fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if args.json:
+                    print(json.dumps({"ai": {"skipped": "scan_already_running"}}))
+                return 0
         return _run_dedup_incremental(args)
 
 
@@ -187,7 +211,7 @@ def _run_dedup_incremental(args: argparse.Namespace) -> int:
         base_url=base_url,
         api_key=api_key,
         model=args.embed_model,
-        cache_path=os.path.join(args.runs_dir, "embed-cache.json"),
+        cache_path=str((Path(args.runs_dir) / "embed-cache.json").resolve()),
     )
     index = EmbeddingIndex(args.index or os.path.join(args.runs_dir, "embed-bank.npz"))
     ledger = Ledger(args.runs_dir)
@@ -201,7 +225,7 @@ def _run_dedup_incremental(args: argparse.Namespace) -> int:
             api_key=api_key,
             model=model,
             confidence_threshold=args.confidence,
-            cache_path=os.path.join(args.runs_dir, "dedup-judge-cache.json"),
+            cache_path=str((Path(args.runs_dir) / "dedup-judge-cache.json").resolve()),
             prompt_version="supersede-v2",
         )
         judge = SupersedeJudge(config)

@@ -13,6 +13,10 @@ from ..policies import Capabilities
 from .base import Adapter
 
 
+class LookupUnavailable(RuntimeError):
+    """A backend lookup failed for a reason that must be retried."""
+
+
 class HindsightAdapter(Adapter):
     """Hindsight REST adapter (API 1.x).
 
@@ -73,12 +77,27 @@ class HindsightAdapter(Adapter):
     def _bank_path(self, suffix: str) -> str:
         return f"/v1/default/banks/{urllib.parse.quote(self.bank)}{suffix}"
 
+    def _complete_window(self, params: dict) -> dict:
+        # A moving row can shift every later offset. Only advance across a
+        # window that fit in one page, with room to detect a stale count.
+        size = self.page_size
+        for _ in range(3):
+            query = urllib.parse.urlencode({**params, "limit": size, "offset": 0})
+            result = self._request("GET", self._bank_path(f"/memories/list?{query}"))
+            items, total = result["items"], result["total"]
+            capacity = min(size, result.get("limit", size))
+            if len(items) == total < capacity and len({item["id"] for item in items}) == total:
+                return result
+            size = max(size, total + 1, len(items) + 1)
+        raise RuntimeError("Hindsight did not return a complete page for the scan window")
+
     def list_memories(
         self, limit: Optional[int] = None, since: Optional[datetime] = None,
         until: Optional[datetime] = None,
     ) -> List[MemoryRecord]:
         out: List[MemoryRecord] = []
         offset = 0
+        complete_window = since is not None and until is not None and limit is None
         while True:
             page = self.page_size
             if limit is not None:
@@ -92,8 +111,11 @@ class HindsightAdapter(Adapter):
                 params["start_date"] = since.isoformat()
             if until is not None:
                 params["end_date"] = until.isoformat()
-            query = urllib.parse.urlencode(params)
-            data = self._request("GET", self._bank_path(f"/memories/list?{query}"))
+            if complete_window:
+                data = self._complete_window(params)
+            else:
+                query = urllib.parse.urlencode(params)
+                data = self._request("GET", self._bank_path(f"/memories/list?{query}"))
             items = data.get("items") or []
             total = int(data.get("total") or 0)
             for item in items:
@@ -172,11 +194,14 @@ class HindsightAdapter(Adapter):
     def get_memory(self, memory_id: str) -> Optional[MemoryRecord]:
         try:
             data = self._request("GET", self._bank_path(f"/memories/{memory_id}"))
-        except Exception:  # noqa: BLE001 - missing/deleted ids are not fatal here
-            return None
-        item = data.get("memory") or data
-        if not isinstance(item, dict) or not item.get("id"):
-            return None
+        except (OSError, RuntimeError, ValueError) as exc:
+            cause = exc.__cause__ or exc
+            if isinstance(cause, urllib.error.HTTPError) and cause.code == 404:
+                return None
+            raise LookupUnavailable(f"could not read memory {memory_id}: {exc}") from exc
+        item = data.get("memory", data) if isinstance(data, dict) else None
+        if not isinstance(item, dict) or item.get("id") != memory_id:
+            raise LookupUnavailable(f"invalid response for memory {memory_id}")
         return self._to_record(item)
 
     def apply(self, action: Action) -> bool:
