@@ -67,8 +67,12 @@ Important limits:
   recorded as irreversible.
 - **Two write switches.** `--apply` turns off dry-run; `MEMGOV_ALLOW_WRITE=1` (or
   `allow_write=True`) unlocks the adapter. Both must agree.
-- **Pagination** is `limit`/`offset` with a 500-record page cap; scans of ~5k records
-  take ~20s in the reference environment.
+- **Pagination** is `limit`/`offset` with a 500-record page cap. The Hindsight
+  adapter accepts `since` and `until` bounds on `updated_at`.
+- **Resumable dry runs.** Pass `--checkpoint <path>` to `dedup-incremental` with
+  the Hindsight adapter. The first run uses `--window-minutes`. Later runs resume
+  from the last completed window and look back ten minutes to catch late writes.
+  Use a separate checkpoint and index for each bank.
 
 ## Adding an adapter
 

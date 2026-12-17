@@ -74,7 +74,8 @@ class HindsightAdapter(Adapter):
         return f"/v1/default/banks/{urllib.parse.quote(self.bank)}{suffix}"
 
     def list_memories(
-        self, limit: Optional[int] = None, since: Optional[datetime] = None
+        self, limit: Optional[int] = None, since: Optional[datetime] = None,
+        until: Optional[datetime] = None,
     ) -> List[MemoryRecord]:
         out: List[MemoryRecord] = []
         offset = 0
@@ -89,6 +90,8 @@ class HindsightAdapter(Adapter):
             }
             if since is not None:
                 params["start_date"] = since.isoformat()
+            if until is not None:
+                params["end_date"] = until.isoformat()
             query = urllib.parse.urlencode(params)
             data = self._request("GET", self._bank_path(f"/memories/list?{query}"))
             items = data.get("items") or []

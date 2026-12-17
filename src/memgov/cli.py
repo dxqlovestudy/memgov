@@ -5,6 +5,7 @@ import json
 import os
 import sys
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import yaml
@@ -144,6 +145,25 @@ def add_adapter_args(p: argparse.ArgumentParser) -> None:
 
 
 def cmd_dedup_incremental(args: argparse.Namespace) -> int:
+    if args.checkpoint is None:
+        return _run_dedup_incremental(args)
+    if args.window_minutes <= 0 or args.apply or args.adapter != "hindsight":
+        raise SystemExit("--checkpoint needs a positive window and a Hindsight dry run")
+
+    import fcntl
+
+    args.checkpoint.parent.mkdir(parents=True, exist_ok=True)
+    with args.checkpoint.with_suffix(".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if args.json:
+                print(json.dumps({"ai": {"skipped": "scan_already_running"}}))
+            return 0
+        return _run_dedup_incremental(args)
+
+
+def _run_dedup_incremental(args: argparse.Namespace) -> int:
     """Sweep records written in the last window and invalidate duplicates.
 
     Two-tier decision: cos >= threshold is duplicate without an LLM; the 0.85..
@@ -211,9 +231,9 @@ def cmd_dedup_incremental(args: argparse.Namespace) -> int:
         dry_run=not args.apply,
         verify_duplicate=verify,
     )
-    report = deduper.run(window_minutes=args.window_minutes)
+    report = deduper.run(window_minutes=args.window_minutes, checkpoint=args.checkpoint)
     if args.json:
-        print(json.dumps(summary(report), ensure_ascii=False, indent=2))
+        print(json.dumps({**summary(report), "ai": report.ai}, ensure_ascii=False, indent=2))
     else:
         print(summarize_incremental(report))
         if not args.apply and report.actions:
@@ -558,6 +578,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     add_common(p_di)
     add_adapter_args(p_di)
     p_di.add_argument("--window-minutes", type=int, default=10)
+    p_di.add_argument("--checkpoint", type=Path, help="resume a Hindsight dry run from its saved scan position")
     p_di.add_argument("--threshold", type=float, default=0.92, help="cosine floor for a no-LLM duplicate")
     p_di.add_argument("--boundary-low", type=float, default=0.85, help="lower bound of the judge band")
     p_di.add_argument("--max-actions", type=int, default=50)

@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlsplit
 
 import numpy as np
 
+from memgov.adapters.hindsight import HindsightAdapter
 from memgov.dedup_incremental import IncrementalDeduper, signature, strip_meta
 from memgov.embeddings import EmbeddingIndex
 from memgov.ledger import Ledger
@@ -64,6 +67,63 @@ class FakeEmbedder:
                 v[self._ortho % 8] = 1.0
             out.append(list(v))
         return out
+
+
+def test_checkpoint_catches_up_and_skips_only_scanned_versions(tmp_path, monkeypatch):
+    adapter = HindsightAdapter("http://test", "test")
+    checkpoint = tmp_path / "cursor.json"
+    previous = datetime.now(timezone.utc) - timedelta(hours=6)
+    already = previous - timedelta(minutes=3)
+    checkpoint.write_text(json.dumps({
+        "bank": adapter.bank,
+        "endpoint": adapter.base_url,
+        "last_successful_scan_at": previous.isoformat(),
+        "recent_updates": {"seen": already.isoformat(), "edited": already.isoformat()},
+    }))
+    items = [
+        {"id": key, "text": key, "fact_type": "world", "updated_at": updated.isoformat()}
+        for key, updated in [("seen", already), ("edited", previous), ("new", previous + timedelta(hours=1))]
+    ]
+    calls = []
+
+    def list_page(method, path):
+        calls.append((method, parse_qs(urlsplit(path).query)))
+        return {"items": items, "total": len(items)}
+
+    monkeypatch.setattr(adapter, "_request", list_page)
+    seen = []
+
+    class Recorder(FakeEmbedder):
+        def embed(self, texts):
+            seen.extend(texts)
+            return super().embed(texts)
+
+    deduper = IncrementalDeduper(adapter, Recorder({}), EmbeddingIndex(str(tmp_path / "idx.npz")),
+                                 Ledger(str(tmp_path)))
+    report = deduper.run(40, checkpoint=checkpoint)
+    assert calls[0][1]["start_date"] == [(previous - timedelta(minutes=10)).isoformat()]
+    assert calls[0][1]["end_date"] == [(previous + timedelta(hours=2)).isoformat()]
+    assert seen == ["edited", "new"]
+    assert report.ai["already_scanned"] == 1
+    assert report.ai["catching_up"] is True
+    assert json.loads(checkpoint.read_text())["last_successful_scan_at"] == calls[0][1]["end_date"][0]
+
+
+def test_failed_incremental_window_leaves_checkpoint_for_retry(tmp_path, monkeypatch):
+    adapter = HindsightAdapter("http://test", "test")
+    checkpoint = tmp_path / "cursor.json"
+    old = {"bank": adapter.bank, "endpoint": adapter.base_url,
+           "last_successful_scan_at": now().isoformat(), "recent_updates": {}}
+    checkpoint.write_text(json.dumps(old))
+
+    def unavailable(*args, **kwargs):
+        raise TimeoutError("list unavailable")
+
+    monkeypatch.setattr(adapter, "list_memories", unavailable)
+    deduper = IncrementalDeduper(adapter, FakeEmbedder({}), EmbeddingIndex(str(tmp_path / "idx.npz")),
+                                 Ledger(str(tmp_path)))
+    assert deduper.run(40, checkpoint=checkpoint).ai["skipped"] == "hindsight_unreachable"
+    assert json.loads(checkpoint.read_text()) == old
 
 
 def unit(*vals):
@@ -163,6 +223,35 @@ def test_boundary_band_with_judge_confirming_duplicate(tmp_path):
     assert [a.memory_id for a in report.actions] == ["old4"]
 
 
+def test_proposal_vs_implemented_is_uncertain(tmp_path):
+    old_text = "在 mng-agent 中新增配置开关 jlpay.protocol.renew.package.notify.enabled，默认值为 true"
+    new_text = "建议新增配置开关 jlpay.protocol.renew.package.notify.enabled，是否上线待定"
+    v = unit(1, 0, 0, 0, 0, 0, 0, 0)
+    old = rec("old-proposal", old_text, now() - timedelta(days=1))
+    new = rec("new-proposal", new_text, now())
+    adapter, d = make([old, new], FakeEmbedder({old_text: v, new_text: v}), tmp_path,
+                      dry_run=False, threshold=0.90)
+    report = d.run(window_minutes=10)
+    assert report.actions == []
+    assert report.ai["summary"]["lifecycle_blocked"] == 1
+    assert adapter.invalidated == []
+
+
+def test_missing_replacement_is_not_action(tmp_path):
+    old_text = "同一条规则的旧写法"
+    new_text = "同一条规则的新写法，内容更完整"
+    v = unit(1, 0, 0, 0, 0, 0, 0, 0)
+    old = rec("old-missing", old_text, now() - timedelta(days=1))
+    new = rec("new-missing", new_text, now())
+    adapter, d = make([old, new], FakeEmbedder({old_text: v, new_text: v}), tmp_path,
+                      dry_run=False, threshold=0.90)
+    adapter.get_memory = lambda _mid: None
+    report = d.run(window_minutes=10)
+    assert report.actions == []
+    assert report.ai["summary"]["unresolved_replacement"] >= 1
+    assert any("replacement" in w and "not valid" in w for w in report.warnings)
+
+
 def test_judge_rejecting_near_duplicate_leaves_record_alone(tmp_path):
     old_text = "配置项 A 为 true"
     new_text = "配置项 A 为 true，附带说明"
@@ -227,9 +316,9 @@ def test_index_incremental_append_keeps_existing(tmp_path):
 
 def test_same_vintage_keeps_the_longer_text(tmp_path):
     """A terser paraphrase must not win just because it was written later."""
-    short = "看板文件放在 /srv/partner-web/dist/boards/，地址 http://172.20.12.116/boards/<名>.html"
-    long = ("看板交付时必须附上访问链接：目录为 /srv/partner-web/dist/boards/，"
-            "文件名用 ASCII 名，访问地址为 http://172.20.12.116/boards/<名>.html 并更新索引")
+    short = "看板文件放在 /srv/example/boards/，地址 https://example.test/boards/<名>.html"
+    long = ("看板交付时必须附上访问链接：目录为 /srv/example/boards/，"
+            "文件名用 ASCII 名，访问地址为 https://example.test/boards/<名>.html 并更新索引")
     v = unit(1, 0, 0, 0, 0, 0, 0, 0)
     older = rec("long", long, now() - timedelta(hours=3))
     newer = rec("short", short, now())
